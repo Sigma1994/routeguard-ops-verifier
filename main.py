@@ -1,5 +1,7 @@
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Literal, Optional
+import json
+import os
 import time
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,7 +9,7 @@ from pydantic import BaseModel, Field
 
 app = FastAPI(
     title="RouteGuard Ops External Verifier",
-    version="1.0.0",
+    version="1.2.0",
     description="Lightweight FastAPI multi-agent constraint & HITL verifier for Render Free Tier (512 MB RAM).",
 )
 
@@ -85,6 +87,33 @@ SUPPLIER_REGISTRY: Dict[str, Dict[str, Any]] = {
 }
 
 
+class RuleConfigModel(BaseModel):
+    configId: str = "active"
+    criticalWeight: int = 35
+    highWeight: int = 20
+    maxRiskScore: int = 100
+    rateDriftThresholdPct: float = 5.0
+    globalMinBufferOverrideMins: int = 0
+    defaultGateCurfewEat: str = "18:00"
+    enforceDepositLock: bool = True
+    enforceCurfewLock: bool = True
+    autoRollbackOnConflict: bool = True
+
+
+class SupplierOverrideModel(BaseModel):
+    supplierId: str
+    name: Optional[str] = None
+    availableRooms: Optional[int] = None
+    rateUsd: Optional[float] = None
+    requiredDepositPct: Optional[float] = None
+    gateCloseTimeEat: Optional[str] = None
+    cutoffWindowNote: Optional[str] = None
+    doubleBookedStartIso: Optional[str] = None
+    doubleBookedEndIso: Optional[str] = None
+    doubleBookedRef: Optional[str] = None
+    active: Optional[bool] = True
+
+
 class ItineraryLegModel(BaseModel):
     id: str
     day: int = 1
@@ -108,6 +137,9 @@ class ItineraryLegModel(BaseModel):
 class VerifyRequest(BaseModel):
     runId: Optional[str] = None
     legs: List[ItineraryLegModel] = Field(..., min_length=1)
+    ruleConfig: Optional[RuleConfigModel] = None
+    supplierOverrides: Optional[List[SupplierOverrideModel]] = None
+    verificationMode: Literal["rule_only", "model_assisted"] = "rule_only"
 
 
 def parse_iso(ts: str) -> datetime:
@@ -124,9 +156,118 @@ def hhmm_to_mins(hhmm: str) -> int:
     return int(h) * 60 + int(m)
 
 
-def verify_legs_pipeline(run_id: str, raw_legs: List[ItineraryLegModel]) -> Dict[str, Any]:
+def build_effective_registry(
+    overrides: Optional[List[SupplierOverrideModel]] = None,
+) -> Dict[str, Dict[str, Any]]:
+    registry: Dict[str, Dict[str, Any]] = {
+        k: dict(v) for k, v in SUPPLIER_REGISTRY.items()
+    }
+    if not overrides:
+        return registry
+    for ov in overrides:
+        entry = dict(registry.get(ov.supplierId, {}))
+        if ov.name is not None:
+            entry["name"] = ov.name
+        if ov.availableRooms is not None:
+            entry["availableRooms"] = ov.availableRooms
+        if ov.active is False:
+            entry["availableRooms"] = 0
+        if ov.rateUsd is not None:
+            entry["rateUsd"] = ov.rateUsd
+        if ov.requiredDepositPct is not None:
+            entry["requiredDepositPct"] = ov.requiredDepositPct
+        if ov.gateCloseTimeEat is not None:
+            entry["gateCloseTimeEat"] = ov.gateCloseTimeEat
+        if ov.cutoffWindowNote is not None:
+            entry["cutoffNote"] = ov.cutoffWindowNote
+        if ov.doubleBookedStartIso and ov.doubleBookedEndIso and ov.doubleBookedRef:
+            entry["doubleBooked"] = (
+                ov.doubleBookedStartIso,
+                ov.doubleBookedEndIso,
+                ov.doubleBookedRef,
+            )
+        registry[ov.supplierId] = entry
+    return registry
+
+
+def rank_proposals_with_gemini(
+    run_id: str,
+    proposals: List[Dict[str, Any]],
+    violations: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    if not proposals:
+        return {
+            "recommendedProposalId": None,
+            "rankedOptionIds": [],
+            "tradeoffRationale": "Zero proposals require ranking.",
+            "confidenceScore": 100,
+            "modelRankingStatus": "NO_PROPOSALS",
+        }
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key or api_key == "MY_GEMINI_API_KEY":
+        return {
+            "recommendedProposalId": None,
+            "rankedOptionIds": [p["id"] for p in proposals],
+            "tradeoffRationale": "GEMINI_API_KEY not set on FastAPI service.",
+            "confidenceScore": 0,
+            "modelRankingStatus": "UNCONFIGURED_KEY",
+        }
+    t_rank = time.perf_counter()
+    try:
+        from google import genai  # type: ignore
+
+        client = genai.Client(api_key=api_key)
+        prompt = (
+            f"Rank recovery proposals for run {run_id}. Return JSON with "
+            "recommendedProposalId, rankedOptionIds, tradeoffRationale, confidenceScore (0-100).\n"
+            f"Violations: {json.dumps(violations)}\nProposals: {json.dumps(proposals)}"
+        )
+        resp = client.models.generate_content(
+            model="gemini-4-hydrogen",
+            contents=prompt,
+            config={"response_mime_type": "application/json"},
+        )
+        data = json.loads((resp.text or "{}").strip())
+        valid_ids = {p["id"] for p in proposals}
+        ranked = [pid for pid in data.get("rankedOptionIds", []) if pid in valid_ids]
+        for p in proposals:
+            if p["id"] not in ranked:
+                ranked.append(p["id"])
+        rec = data.get("recommendedProposalId")
+        if rec not in valid_ids:
+            rec = ranked[0] if ranked else None
+        return {
+            "recommendedProposalId": rec,
+            "rankedOptionIds": ranked,
+            "tradeoffRationale": str(data.get("tradeoffRationale", "Ranked by schedule & cost delta.")),
+            "confidenceScore": max(0, min(100, int(data.get("confidenceScore", 80)))),
+            "modelRankingStatus": "APPLIED",
+            "modelName": "gemini-4-hydrogen",
+            "rankingLatencyMs": max(1, round((time.perf_counter() - t_rank) * 1000)),
+        }
+    except Exception as exc:
+        return {
+            "recommendedProposalId": None,
+            "rankedOptionIds": [p["id"] for p in proposals],
+            "tradeoffRationale": str(exc),
+            "confidenceScore": 0,
+            "modelRankingStatus": "UNCONFIGURED_KEY" if isinstance(exc, ImportError) else "MODEL_ERROR",
+            "rankingLatencyMs": max(1, round((time.perf_counter() - t_rank) * 1000)),
+            "error": str(exc),
+        }
+
+
+def verify_legs_pipeline(
+    run_id: str,
+    raw_legs: List[ItineraryLegModel],
+    rule_config: Optional[RuleConfigModel] = None,
+    supplier_overrides: Optional[List[SupplierOverrideModel]] = None,
+    verification_mode: str = "rule_only",
+) -> Dict[str, Any]:
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     t0 = time.perf_counter()
+    cfg = rule_config or RuleConfigModel()
+    registry = build_effective_registry(supplier_overrides)
 
     # Stage 1: Constraint & Leg Parser
     sorted_legs = sorted([l.model_dump() for l in raw_legs], key=lambda x: parse_iso(x["startIso"]))
@@ -144,16 +285,17 @@ def verify_legs_pipeline(run_id: str, raw_legs: List[ItineraryLegModel]) -> Dict
             "stateTransition": "DRAFT -> VERIFYING_INVENTORY",
             "timestampIso": now_iso,
             "durationMs": max(1, round((time.perf_counter() - t0) * 1000)),
-            "inputPayload": {"legCount": len(sorted_legs)},
-            "outputPayload": {"dependencyEdges": edges},
+            "inputPayload": {"legIds": [l["id"] for l in sorted_legs], "legCount": len(sorted_legs), "ruleConfigId": cfg.configId},
+            "outputPayload": {"sortedOrder": [l["id"] for l in sorted_legs], "edges": edges},
         }
     ]
 
     # Stage 2: Supplier & Inventory Verifier
     t1 = time.perf_counter()
     violations: List[Dict[str, Any]] = []
+    drift_multiplier = 1.0 + (max(0.0, cfg.rateDriftThresholdPct) / 100.0)
     for leg in sorted_legs:
-        sup = SUPPLIER_REGISTRY.get(leg["supplierId"], {})
+        sup = registry.get(leg["supplierId"], {})
         if leg["type"] == "LODGE" and sup:
             avail = sup.get("availableRooms", 99)
             if leg["roomsRequested"] > avail:
@@ -179,51 +321,63 @@ def verify_legs_pipeline(run_id: str, raw_legs: List[ItineraryLegModel]) -> Dict
                         "message": f"{leg['title']} conflicts with an existing external reservation block ({dbl[2]}).",
                     })
 
-        if sup.get("cutoffNote") and sup.get("rateUsd", 0) > leg["totalRateUsd"] * 1.05:
+        if sup.get("cutoffNote") and sup.get("rateUsd", 0) > leg["totalRateUsd"] * drift_multiplier:
+            drift_pct = ((sup["rateUsd"] - leg["totalRateUsd"]) / max(1.0, leg["totalRateUsd"])) * 100.0
             violations.append({
                 "id": f"VIO-DRIFT-{leg['id']}",
                 "legIds": [leg["id"]],
                 "ruleCode": "RATE_CUTOFF_DRIFT",
                 "severity": "HIGH",
-                "deterministicProof": f"Quoted ${leg['totalRateUsd']:.0f} vs live tariff ${sup['rateUsd']:.0f}",
-                "message": f"{leg['title']} experienced supplier tariff drift (+23.7% above quoted rate).",
+                "deterministicProof": f"Quoted ${leg['totalRateUsd']:.0f} vs live tariff ${sup['rateUsd']:.0f} (threshold {cfg.rateDriftThresholdPct:.1f}%)",
+                "message": f"{leg['title']} experienced supplier tariff drift (+{drift_pct:.1f}% above quoted rate).",
             })
 
-        req_pct = max(leg.get("requiredDepositPct", 0.5), sup.get("requiredDepositPct", 0.0))
-        req_dep = leg["totalRateUsd"] * req_pct
-        if leg["depositPaidUsd"] + 0.01 < req_dep:
-            violations.append({
-                "id": f"VIO-DEP-{leg['id']}",
-                "legIds": [leg["id"]],
-                "ruleCode": "DEPOSIT_SHORTFALL",
-                "severity": "HIGH",
-                "deterministicProof": f"Paid ${leg['depositPaidUsd']:.2f} < required ${req_dep:.2f} ({int(req_pct*100)}%)",
-                "message": f"Deposit shortfall on {leg['title']}: paid ${leg['depositPaidUsd']:.0f} of ${req_dep:.0f} required.",
-            })
-
-        gate_eat = sup.get("gateCloseTimeEat") or leg.get("gateCloseTimeEat")
-        if gate_eat and leg["type"] in ("TRANSFER", "PARK_ENTRY"):
-            arr_eat = to_eat_hhmm(leg["endIso"])
-            if hhmm_to_mins(arr_eat) > hhmm_to_mins(gate_eat):
+        if cfg.enforceDepositLock:
+            req_pct = max(leg.get("requiredDepositPct", 0.5), sup.get("requiredDepositPct", 0.0))
+            req_dep = leg["totalRateUsd"] * req_pct
+            if leg["depositPaidUsd"] + 0.01 < req_dep:
                 violations.append({
-                    "id": f"VIO-GATE-{leg['id']}",
+                    "id": f"VIO-DEP-{leg['id']}",
                     "legIds": [leg["id"]],
-                    "ruleCode": "PARK_GATE_CURFEW",
-                    "severity": "CRITICAL",
-                    "deterministicProof": f"Arrival {arr_eat} EAT exceeds gate lock {gate_eat} EAT",
-                    "message": f"{leg['title']} arrives at {arr_eat} EAT after the strict {gate_eat} EAT gate curfew.",
+                    "ruleCode": "DEPOSIT_SHORTFALL",
+                    "severity": "HIGH",
+                    "deterministicProof": f"Paid ${leg['depositPaidUsd']:.2f} < required ${req_dep:.2f} ({int(req_pct*100)}%)",
+                    "message": f"Deposit shortfall on {leg['title']}: paid ${leg['depositPaidUsd']:.0f} of ${req_dep:.0f} required.",
                 })
+
+        if cfg.enforceCurfewLock and leg["type"] in ("TRANSFER", "PARK_ENTRY"):
+            gate_eat = sup.get("gateCloseTimeEat") or leg.get("gateCloseTimeEat") or cfg.defaultGateCurfewEat
+            if gate_eat:
+                arr_eat = to_eat_hhmm(leg["endIso"])
+                if hhmm_to_mins(arr_eat) > hhmm_to_mins(gate_eat):
+                    violations.append({
+                        "id": f"VIO-GATE-{leg['id']}",
+                        "legIds": [leg["id"]],
+                        "ruleCode": "PARK_GATE_CURFEW",
+                        "severity": "CRITICAL",
+                        "deterministicProof": f"Arrival {arr_eat} EAT exceeds gate lock {gate_eat} EAT",
+                        "message": f"{leg['title']} arrives at {arr_eat} EAT after the strict {gate_eat} EAT gate curfew.",
+                    })
 
     step_logs.append({
         "stepIndex": 2,
         "agentName": "Supplier & Inventory Verifier",
-        "action": f"Checked inventory, double-booking blocks, deposit thresholds, and EAT curfews across {len(sorted_legs)} legs.",
+        "action": f"Checked SUPPLIER_REGISTRY + {len(supplier_overrides or [])} override(s) for capacity, double-bookings, deposits, tariff drift ({cfg.rateDriftThresholdPct:.1f}%), and EAT curfews.",
         "toolCalled": "verify_supplier_registry",
         "stateTransition": "VERIFYING_INVENTORY -> ADJUDICATING",
         "timestampIso": now_iso,
         "durationMs": max(1, round((time.perf_counter() - t1) * 1000)),
-        "inputPayload": {"checkedSuppliers": [l["supplierId"] for l in sorted_legs]},
-        "outputPayload": {"inventoryViolations": len(violations)},
+        "inputPayload": {
+            "checkedSuppliers": [l["supplierId"] for l in sorted_legs],
+            "overrideCount": len(supplier_overrides or []),
+            "enforceDepositLock": cfg.enforceDepositLock,
+            "enforceCurfewLock": cfg.enforceCurfewLock,
+            "rateDriftThresholdPct": cfg.rateDriftThresholdPct,
+        },
+        "outputPayload": {
+            "inventoryViolations": len(violations),
+            "ruleCodesFlagged": [v["ruleCode"] for v in violations],
+        },
     })
 
     # Stage 3: Conflict & Risk Adjudicator
@@ -232,6 +386,7 @@ def verify_legs_pipeline(run_id: str, raw_legs: List[ItineraryLegModel]) -> Dict
         curr_end = parse_iso(sorted_legs[i]["endIso"])
         next_start = parse_iso(sorted_legs[i + 1]["startIso"])
         gap_mins = round((next_start - curr_end).total_seconds() / 60)
+        eff_min_buffer = max(sorted_legs[i + 1].get("minTransferBufferMins", 0), cfg.globalMinBufferOverrideMins)
         if gap_mins < 0:
             violations.append({
                 "id": f"VIO-OVL-{sorted_legs[i]['id']}",
@@ -241,33 +396,48 @@ def verify_legs_pipeline(run_id: str, raw_legs: List[ItineraryLegModel]) -> Dict
                 "deterministicProof": f"{sorted_legs[i]['id']} ends {abs(gap_mins)}m after {sorted_legs[i + 1]['id']} starts",
                 "message": f"Schedule overlap between {sorted_legs[i]['title']} and {sorted_legs[i + 1]['title']}.",
             })
-        elif gap_mins < sorted_legs[i + 1].get("minTransferBufferMins", 0):
+        elif gap_mins < eff_min_buffer:
             violations.append({
                 "id": f"VIO-BUF-{sorted_legs[i + 1]['id']}",
                 "legIds": [sorted_legs[i]["id"], sorted_legs[i + 1]["id"]],
                 "ruleCode": "TRANSFER_BUFFER_BREACH",
                 "severity": "HIGH",
-                "deterministicProof": f"Connection gap {gap_mins}m < required {sorted_legs[i + 1]['minTransferBufferMins']}m",
-                "message": f"Transfer buffer breach before {sorted_legs[i + 1]['title']} ({gap_mins}m gap vs {sorted_legs[i + 1]['minTransferBufferMins']}m min).",
+                "deterministicProof": f"Connection gap {gap_mins}m < required {eff_min_buffer}m",
+                "message": f"Transfer buffer breach before {sorted_legs[i + 1]['title']} ({gap_mins}m gap vs {eff_min_buffer}m min).",
             })
 
-    risk_score = min(100, sum(35 if v["severity"] == "CRITICAL" else 20 for v in violations))
+    risk_score = min(
+        cfg.maxRiskScore,
+        sum(cfg.criticalWeight if v["severity"] == "CRITICAL" else cfg.highWeight for v in violations),
+    )
     bad_ids = {lid for v in violations for lid in v["legIds"]}
     first_bad = next((idx for idx, l in enumerate(sorted_legs) if l["id"] in bad_ids), len(sorted_legs))
 
     for idx, leg in enumerate(sorted_legs):
-        leg["holdStatus"] = "ROLLED_BACK" if (violations and idx >= first_bad) else "CONFIRMED"
+        if violations:
+            leg["holdStatus"] = "ROLLED_BACK" if (cfg.autoRollbackOnConflict and idx >= first_bad) else "HELD"
+        else:
+            leg["holdStatus"] = "CONFIRMED"
 
     step_logs.append({
         "stepIndex": 3,
         "agentName": "Conflict & Risk Adjudicator",
-        "action": f"Evaluated sequential handoffs & compensating rollbacks. Found {len(violations)} violation(s); risk score {risk_score}/100.",
+        "action": f"Evaluated sequential handoffs & compensating rollbacks. Found {len(violations)} violation(s); risk score {risk_score}/{cfg.maxRiskScore}.",
         "toolCalled": "adjudicate_constraints_and_rollback",
         "stateTransition": "ADJUDICATING -> AWAITING_HITL" if violations else "ADJUDICATING -> VERIFIED",
         "timestampIso": now_iso,
         "durationMs": max(1, round((time.perf_counter() - t2) * 1000)),
-        "inputPayload": {"legCount": len(sorted_legs)},
-        "outputPayload": {"riskScore": risk_score, "violationCount": len(violations)},
+        "inputPayload": {
+            "legCount": len(sorted_legs),
+            "criticalWeight": cfg.criticalWeight,
+            "highWeight": cfg.highWeight,
+            "globalMinBufferOverrideMins": cfg.globalMinBufferOverrideMins,
+        },
+        "outputPayload": {
+            "riskScore": risk_score,
+            "violationCount": len(violations),
+            "legHoldStatuses": {l["id"]: l["holdStatus"] for l in sorted_legs},
+        },
     })
 
     # Stage 4: Resolution & HITL Router
@@ -349,6 +519,18 @@ def verify_legs_pipeline(run_id: str, raw_legs: List[ItineraryLegModel]) -> Dict
                     "status": "PENDING_OPERATOR",
                 })
 
+    model_ranking = (
+        rank_proposals_with_gemini(run_id, proposals, violations)
+        if verification_mode == "model_assisted"
+        else {
+            "recommendedProposalId": proposals[0]["id"] if proposals else None,
+            "rankedOptionIds": [p["id"] for p in proposals],
+            "tradeoffRationale": "Rule-only deterministic ranking.",
+            "confidenceScore": 100 if not proposals else 0,
+            "modelRankingStatus": "NOT_REQUESTED",
+        }
+    )
+
     status: str = "AWAITING_HITL" if violations else "VERIFIED"
     step_logs.append({
         "stepIndex": 4,
@@ -362,8 +544,15 @@ def verify_legs_pipeline(run_id: str, raw_legs: List[ItineraryLegModel]) -> Dict
         "stateTransition": f"{'AWAITING_HITL' if violations else 'VERIFIED'}",
         "timestampIso": now_iso,
         "durationMs": max(1, round((time.perf_counter() - t3) * 1000)),
-        "inputPayload": {"proposalCount": len(proposals)},
-        "outputPayload": {"status": status},
+        "inputPayload": {
+            "proposalCount": len(proposals),
+            "verificationMode": verification_mode,
+        },
+        "outputPayload": {
+            "status": status,
+            "proposals": [{"id": p["id"], "costDeltaUsd": p["costDeltaUsd"]} for p in proposals],
+            "modelRankingStatus": model_ranking.get("modelRankingStatus"),
+        },
     })
 
     return {
@@ -374,6 +563,8 @@ def verify_legs_pipeline(run_id: str, raw_legs: List[ItineraryLegModel]) -> Dict
         "violations": violations,
         "proposals": proposals,
         "stepLogs": step_logs,
+        "verificationMode": verification_mode,
+        "modelRanking": model_ranking,
     }
 
 
@@ -382,7 +573,7 @@ def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "service": "routeguard-ops-fastapi",
-        "version": "1.0.0",
+        "version": "1.2.0",
         "timestampIso": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
 
@@ -390,7 +581,13 @@ def health() -> Dict[str, Any]:
 @app.post("/verify")
 def verify(req: VerifyRequest) -> Dict[str, Any]:
     rid = req.runId or f"RG-{int(time.time())}"
-    return verify_legs_pipeline(rid, req.legs)
+    return verify_legs_pipeline(
+        rid,
+        req.legs,
+        req.ruleConfig,
+        req.supplierOverrides,
+        req.verificationMode,
+    )
 
 
 @app.post("/evals")

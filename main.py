@@ -1,16 +1,19 @@
 from datetime import datetime, timezone, timedelta
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, TypedDict
 import json
 import os
 import time
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field
 
 app = FastAPI(
-    title="RouteGuard Ops External Verifier",
-    version="1.2.0",
-    description="Lightweight FastAPI multi-agent constraint & HITL verifier for Render Free Tier (512 MB RAM).",
+    title="Safari Desk External Verifier (LangGraph Core)",
+    version="2.0.0",
+    description="LangGraph StateGraph + FastAPI multi-agent constraint & HITL verifier for Render Free Tier (512 MB RAM) & Cloud Run.",
 )
 
 app.add_middleware(
@@ -136,7 +139,21 @@ class ItineraryLegModel(BaseModel):
 
 class VerifyRequest(BaseModel):
     runId: Optional[str] = None
+    threadId: Optional[str] = None
     legs: List[ItineraryLegModel] = Field(..., min_length=1)
+    ruleConfig: Optional[RuleConfigModel] = None
+    supplierOverrides: Optional[List[SupplierOverrideModel]] = None
+    verificationMode: Literal["rule_only", "model_assisted"] = "rule_only"
+
+
+class HitlResumeRequest(BaseModel):
+    runId: Optional[str] = None
+    threadId: Optional[str] = None
+    decision: Literal["APPROVED", "REJECTED", "OVERRIDDEN"]
+    proposalId: str
+    operatorNote: str = Field(..., min_length=3)
+    legs: List[ItineraryLegModel] = Field(..., min_length=1)
+    proposals: List[Dict[str, Any]] = Field(default_factory=list)
     ruleConfig: Optional[RuleConfigModel] = None
     supplierOverrides: Optional[List[SupplierOverrideModel]] = None
     verificationMode: Literal["rule_only", "model_assisted"] = "rule_only"
@@ -188,6 +205,125 @@ def build_effective_registry(
             )
         registry[ov.supplierId] = entry
     return registry
+
+
+class AdapterActionRequest(BaseModel):
+    supplierId: str
+    legId: Optional[str] = None
+    startIso: Optional[str] = None
+    endIso: Optional[str] = None
+    roomsRequested: int = 1
+    legTotalUsd: float = 0.0
+    holdId: Optional[str] = None
+    reason: Optional[str] = None
+    supplierOverrides: Optional[List[SupplierOverrideModel]] = None
+
+
+class SupplierAdapter:
+    """Pluggable supplier interface for inventory checks, provisional holds, confirms, and releases."""
+
+    def checkAvailability(
+        self,
+        supplier_id: str,
+        start_iso: str,
+        end_iso: str,
+        rooms_requested: int,
+        leg_total_usd: float,
+    ) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def placeHold(
+        self,
+        leg_id: str,
+        supplier_id: str,
+        start_iso: str,
+        end_iso: str,
+        rooms_requested: int,
+    ) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def confirmHold(self, hold_id: str, supplier_id: str) -> Dict[str, Any]:
+        raise NotImplementedError
+
+    def releaseHold(
+        self, hold_id: str, supplier_id: str, reason: str = "compensating_rollback"
+    ) -> Dict[str, Any]:
+        raise NotImplementedError
+
+
+HOLD_LEDGER: Dict[str, Dict[str, Any]] = {}
+
+
+class RegistrySupplierAdapter(SupplierAdapter):
+    def __init__(self, registry: Dict[str, Dict[str, Any]]):
+        self.registry = registry
+
+    def checkAvailability(
+        self,
+        supplier_id: str,
+        start_iso: str,
+        end_iso: str,
+        rooms_requested: int,
+        leg_total_usd: float,
+    ) -> Dict[str, Any]:
+        sup = self.registry.get(supplier_id, {})
+        avail = sup.get("availableRooms", 99) if sup else 99
+        dbl = sup.get("doubleBooked")
+        overlap_ref = None
+        if dbl and start_iso and end_iso:
+            s1, e1 = parse_iso(start_iso), parse_iso(end_iso)
+            s2, e2 = parse_iso(dbl[0]), parse_iso(dbl[1])
+            if s1 < e2 and s2 < e1:
+                overlap_ref = dbl[2]
+        return {
+            "supplierId": supplier_id,
+            "found": bool(sup),
+            "availableRooms": avail,
+            "roomsRequested": rooms_requested,
+            "capacityOk": rooms_requested <= avail,
+            "liveRateUsd": sup.get("rateUsd", leg_total_usd),
+            "requiredDepositPct": sup.get("requiredDepositPct", 0.5),
+            "gateCloseTimeEat": sup.get("gateCloseTimeEat"),
+            "overlapConflictRef": overlap_ref,
+        }
+
+    def placeHold(
+        self,
+        leg_id: str,
+        supplier_id: str,
+        start_iso: str,
+        end_iso: str,
+        rooms_requested: int,
+    ) -> Dict[str, Any]:
+        hold_id = f"HLD-{leg_id}-{int(time.time() * 1000) % 100000}"
+        record = {
+            "holdId": hold_id,
+            "legId": leg_id,
+            "supplierId": supplier_id,
+            "startIso": start_iso,
+            "endIso": end_iso,
+            "roomsRequested": rooms_requested,
+            "state": "HELD",
+        }
+        if len(HOLD_LEDGER) > 200:
+            HOLD_LEDGER.clear()
+        HOLD_LEDGER[hold_id] = record
+        return record
+
+    def confirmHold(self, hold_id: str, supplier_id: str) -> Dict[str, Any]:
+        existing = HOLD_LEDGER.get(hold_id, {"holdId": hold_id, "supplierId": supplier_id})
+        existing["state"] = "CONFIRMED"
+        HOLD_LEDGER[hold_id] = existing
+        return existing
+
+    def releaseHold(
+        self, hold_id: str, supplier_id: str, reason: str = "compensating_rollback"
+    ) -> Dict[str, Any]:
+        existing = HOLD_LEDGER.get(hold_id, {"holdId": hold_id, "supplierId": supplier_id})
+        existing["state"] = "RELEASED"
+        existing["releaseReason"] = reason
+        HOLD_LEDGER[hold_id] = existing
+        return existing
 
 
 def rank_proposals_with_gemini(
@@ -257,48 +393,100 @@ def rank_proposals_with_gemini(
         }
 
 
-def verify_legs_pipeline(
-    run_id: str,
-    raw_legs: List[ItineraryLegModel],
-    rule_config: Optional[RuleConfigModel] = None,
-    supplier_overrides: Optional[List[SupplierOverrideModel]] = None,
-    verification_mode: str = "rule_only",
-) -> Dict[str, Any]:
-    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    t0 = time.perf_counter()
-    cfg = rule_config or RuleConfigModel()
-    registry = build_effective_registry(supplier_overrides)
+class SafariDeskGraphState(TypedDict, total=False):
+    run_id: str
+    thread_id: str
+    entry_mode: str
+    recheck_after_hitl: bool
+    raw_legs: List[Dict[str, Any]]
+    sorted_legs: List[Dict[str, Any]]
+    edges: List[Dict[str, Any]]
+    rule_config: Dict[str, Any]
+    supplier_overrides: List[Dict[str, Any]]
+    registry: Dict[str, Dict[str, Any]]
+    verification_mode: str
+    violations: List[Dict[str, Any]]
+    proposals: List[Dict[str, Any]]
+    model_ranking: Dict[str, Any]
+    risk_score: int
+    hold_actions: List[Dict[str, Any]]
+    status: str
+    hitl_decision: Optional[str]
+    hitl_proposal_id: Optional[str]
+    hitl_operator_note: Optional[str]
+    step_logs: List[Dict[str, Any]]
+    graph_path: List[str]
 
-    # Stage 1: Constraint & Leg Parser
-    sorted_legs = sorted([l.model_dump() for l in raw_legs], key=lambda x: parse_iso(x["startIso"]))
-    edges = []
+
+def node_entry_router(state: SafariDeskGraphState) -> Dict[str, Any]:
+    return {"graph_path": list(state.get("graph_path") or [])}
+
+
+def route_entry(state: SafariDeskGraphState) -> str:
+    if state.get("entry_mode") == "resume_stateless":
+        return "hitl_gate"
+    return "parse_legs"
+
+
+def node_parse_legs(state: SafariDeskGraphState) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    cfg = RuleConfigModel(**(state.get("rule_config") or {}))
+    raw_legs = list(state.get("raw_legs") or [])
+    sorted_legs = sorted([dict(l) for l in raw_legs], key=lambda x: parse_iso(x["startIso"]))
+    edges: List[Dict[str, Any]] = []
     for i in range(len(sorted_legs) - 1):
-        gap = round((parse_iso(sorted_legs[i + 1]["startIso"]) - parse_iso(sorted_legs[i]["endIso"])).total_seconds() / 60)
+        gap = round(
+            (parse_iso(sorted_legs[i + 1]["startIso"]) - parse_iso(sorted_legs[i]["endIso"])).total_seconds() / 60
+        )
         edges.append({"from": sorted_legs[i]["id"], "to": sorted_legs[i + 1]["id"], "gapMins": gap})
 
-    step_logs: List[Dict[str, Any]] = [
-        {
-            "stepIndex": 1,
-            "agentName": "Constraint & Leg Parser",
-            "action": f"Normalized {len(sorted_legs)} itinerary legs chronologically and mapped {len(edges)} dependency edges.",
-            "toolCalled": "parse_and_sort_legs",
-            "stateTransition": "DRAFT -> VERIFYING_INVENTORY",
-            "timestampIso": now_iso,
-            "durationMs": max(1, round((time.perf_counter() - t0) * 1000)),
-            "inputPayload": {"legIds": [l["id"] for l in sorted_legs], "legCount": len(sorted_legs), "ruleConfigId": cfg.configId},
-            "outputPayload": {"sortedOrder": [l["id"] for l in sorted_legs], "edges": edges},
-        }
-    ]
+    logs = list(state.get("step_logs") or [])
+    logs.append({
+        "stepIndex": len(logs) + 1,
+        "agentName": "Constraint & Leg Parser",
+        "action": f"Normalized {len(sorted_legs)} itinerary legs chronologically and mapped {len(edges)} dependency edges via LangGraph node parse_legs.",
+        "toolCalled": "langgraph.node:parse_legs",
+        "stateTransition": "DRAFT -> VERIFYING_INVENTORY",
+        "timestampIso": now_iso,
+        "durationMs": max(1, round((time.perf_counter() - t0) * 1000)),
+        "inputPayload": {"legIds": [l["id"] for l in sorted_legs], "legCount": len(sorted_legs), "ruleConfigId": cfg.configId},
+        "outputPayload": {"sortedOrder": [l["id"] for l in sorted_legs], "edges": edges},
+    })
+    return {
+        "sorted_legs": sorted_legs,
+        "edges": edges,
+        "status": "VERIFYING_INVENTORY",
+        "step_logs": logs,
+        "graph_path": [*(state.get("graph_path") or []), "parse_legs"],
+    }
 
-    # Stage 2: Supplier & Inventory Verifier
+
+def node_verify_suppliers(state: SafariDeskGraphState) -> Dict[str, Any]:
     t1 = time.perf_counter()
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    cfg = RuleConfigModel(**(state.get("rule_config") or {}))
+    registry = state.get("registry") or {}
+    sorted_legs = [dict(l) for l in (state.get("sorted_legs") or [])]
+    supplier_overrides = list(state.get("supplier_overrides") or [])
+    adapter = RegistrySupplierAdapter(registry)
+    adapter_checks: List[Dict[str, Any]] = []
     violations: List[Dict[str, Any]] = []
     drift_multiplier = 1.0 + (max(0.0, cfg.rateDriftThresholdPct) / 100.0)
+
     for leg in sorted_legs:
         sup = registry.get(leg["supplierId"], {})
+        avail_check = adapter.checkAvailability(
+            leg["supplierId"],
+            leg["startIso"],
+            leg["endIso"],
+            leg["roomsRequested"],
+            leg["totalRateUsd"],
+        )
+        adapter_checks.append(avail_check)
         if leg["type"] == "LODGE" and sup:
-            avail = sup.get("availableRooms", 99)
-            if leg["roomsRequested"] > avail:
+            avail = avail_check["availableRooms"]
+            if not avail_check["capacityOk"]:
                 violations.append({
                     "id": f"VIO-CAP-{leg['id']}",
                     "legIds": [leg["id"]],
@@ -308,18 +496,15 @@ def verify_legs_pipeline(
                     "message": f"{leg['title']} only has {avail} open room(s) for {leg['roomsRequested']} requested.",
                 })
             dbl = sup.get("doubleBooked")
-            if dbl:
-                s1, e1 = parse_iso(leg["startIso"]), parse_iso(leg["endIso"])
-                s2, e2 = parse_iso(dbl[0]), parse_iso(dbl[1])
-                if s1 < e2 and s2 < e1:
-                    violations.append({
-                        "id": f"VIO-DBL-{leg['id']}",
-                        "legIds": [leg["id"]],
-                        "ruleCode": "DOUBLE_BOOKED_SUPPLIER",
-                        "severity": "CRITICAL",
-                        "deterministicProof": f"Overlaps external supplier block {dbl[2]} ({dbl[0]} -> {dbl[1]})",
-                        "message": f"{leg['title']} conflicts with an existing external reservation block ({dbl[2]}).",
-                    })
+            if dbl and avail_check["overlapConflictRef"]:
+                violations.append({
+                    "id": f"VIO-DBL-{leg['id']}",
+                    "legIds": [leg["id"]],
+                    "ruleCode": "DOUBLE_BOOKED_SUPPLIER",
+                    "severity": "CRITICAL",
+                    "deterministicProof": f"Overlaps external supplier block {dbl[2]} ({dbl[0]} -> {dbl[1]})",
+                    "message": f"{leg['title']} conflicts with an existing external reservation block ({dbl[2]}).",
+                })
 
         if sup.get("cutoffNote") and sup.get("rateUsd", 0) > leg["totalRateUsd"] * drift_multiplier:
             drift_pct = ((sup["rateUsd"] - leg["totalRateUsd"]) / max(1.0, leg["totalRateUsd"])) * 100.0
@@ -359,17 +544,18 @@ def verify_legs_pipeline(
                         "message": f"{leg['title']} arrives at {arr_eat} EAT after the strict {gate_eat} EAT gate curfew.",
                     })
 
-    step_logs.append({
-        "stepIndex": 2,
+    logs = list(state.get("step_logs") or [])
+    logs.append({
+        "stepIndex": len(logs) + 1,
         "agentName": "Supplier & Inventory Verifier",
-        "action": f"Checked SUPPLIER_REGISTRY + {len(supplier_overrides or [])} override(s) for capacity, double-bookings, deposits, tariff drift ({cfg.rateDriftThresholdPct:.1f}%), and EAT curfews.",
-        "toolCalled": "verify_supplier_registry",
+        "action": f"Checked SupplierAdapter + {len(supplier_overrides)} override(s) for capacity, double-bookings, deposits, tariff drift ({cfg.rateDriftThresholdPct:.1f}%), and EAT curfews.",
+        "toolCalled": "SupplierAdapter.checkAvailability",
         "stateTransition": "VERIFYING_INVENTORY -> ADJUDICATING",
         "timestampIso": now_iso,
         "durationMs": max(1, round((time.perf_counter() - t1) * 1000)),
         "inputPayload": {
             "checkedSuppliers": [l["supplierId"] for l in sorted_legs],
-            "overrideCount": len(supplier_overrides or []),
+            "overrideCount": len(supplier_overrides),
             "enforceDepositLock": cfg.enforceDepositLock,
             "enforceCurfewLock": cfg.enforceCurfewLock,
             "rateDriftThresholdPct": cfg.rateDriftThresholdPct,
@@ -377,11 +563,26 @@ def verify_legs_pipeline(
         "outputPayload": {
             "inventoryViolations": len(violations),
             "ruleCodesFlagged": [v["ruleCode"] for v in violations],
+            "adapterChecks": len(adapter_checks),
         },
     })
+    return {
+        "sorted_legs": sorted_legs,
+        "violations": violations,
+        "step_logs": logs,
+        "graph_path": [*(state.get("graph_path") or []), "verify_suppliers"],
+    }
 
-    # Stage 3: Conflict & Risk Adjudicator
+
+def node_adjudicate_risk(state: SafariDeskGraphState) -> Dict[str, Any]:
     t2 = time.perf_counter()
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    cfg = RuleConfigModel(**(state.get("rule_config") or {}))
+    registry = state.get("registry") or {}
+    adapter = RegistrySupplierAdapter(registry)
+    sorted_legs = [dict(l) for l in (state.get("sorted_legs") or [])]
+    violations = list(state.get("violations") or [])
+
     for i in range(len(sorted_legs) - 1):
         curr_end = parse_iso(sorted_legs[i]["endIso"])
         next_start = parse_iso(sorted_legs[i + 1]["startIso"])
@@ -413,17 +614,28 @@ def verify_legs_pipeline(
     bad_ids = {lid for v in violations for lid in v["legIds"]}
     first_bad = next((idx for idx, l in enumerate(sorted_legs) if l["id"] in bad_ids), len(sorted_legs))
 
+    hold_actions: List[Dict[str, Any]] = []
     for idx, leg in enumerate(sorted_legs):
+        hold = adapter.placeHold(
+            leg["id"], leg["supplierId"], leg["startIso"], leg["endIso"], leg["roomsRequested"]
+        )
         if violations:
-            leg["holdStatus"] = "ROLLED_BACK" if (cfg.autoRollbackOnConflict and idx >= first_bad) else "HELD"
+            if cfg.autoRollbackOnConflict and idx >= first_bad:
+                leg["holdStatus"] = "ROLLED_BACK"
+                hold_actions.append(adapter.releaseHold(hold["holdId"], leg["supplierId"], "conflict_rollback"))
+            else:
+                leg["holdStatus"] = "HELD"
+                hold_actions.append(hold)
         else:
             leg["holdStatus"] = "CONFIRMED"
+            hold_actions.append(adapter.confirmHold(hold["holdId"], leg["supplierId"]))
 
-    step_logs.append({
-        "stepIndex": 3,
+    logs = list(state.get("step_logs") or [])
+    logs.append({
+        "stepIndex": len(logs) + 1,
         "agentName": "Conflict & Risk Adjudicator",
         "action": f"Evaluated sequential handoffs & compensating rollbacks. Found {len(violations)} violation(s); risk score {risk_score}/{cfg.maxRiskScore}.",
-        "toolCalled": "adjudicate_constraints_and_rollback",
+        "toolCalled": "langgraph.node:adjudicate_risk",
         "stateTransition": "ADJUDICATING -> AWAITING_HITL" if violations else "ADJUDICATING -> VERIFIED",
         "timestampIso": now_iso,
         "durationMs": max(1, round((time.perf_counter() - t2) * 1000)),
@@ -437,143 +649,472 @@ def verify_legs_pipeline(
             "riskScore": risk_score,
             "violationCount": len(violations),
             "legHoldStatuses": {l["id"]: l["holdStatus"] for l in sorted_legs},
+            "adapterHolds": len(hold_actions),
         },
     })
+    return {
+        "sorted_legs": sorted_legs,
+        "violations": violations,
+        "risk_score": risk_score,
+        "hold_actions": hold_actions,
+        "step_logs": logs,
+        "graph_path": [*(state.get("graph_path") or []), "adjudicate_risk"],
+    }
 
-    # Stage 4: Resolution & HITL Router
+
+def route_after_adjudication(state: SafariDeskGraphState) -> str:
+    violations = state.get("violations") or []
+    if not violations:
+        return "confirm_clean"
+    if state.get("recheck_after_hitl"):
+        return "conflict_exit"
+    return "propose_resolutions"
+
+
+def node_confirm_clean(state: SafariDeskGraphState) -> Dict[str, Any]:
     t3 = time.perf_counter()
-    proposals: List[Dict[str, Any]] = []
-    if violations:
-        seen_targets = set()
-        for v in violations:
-            target_id = v["legIds"][0]
-            if target_id in seen_targets:
-                continue
-            seen_targets.add(target_id)
-            target_leg = next((l for l in sorted_legs if l["id"] == target_id), sorted_legs[0])
-
-            if v["ruleCode"] in ("DOUBLE_BOOKED_SUPPLIER", "ROOM_CAPACITY_EXCEEDED") and "SAMBURU" in target_leg["supplierId"]:
-                proposals.append({
-                    "id": f"PROP-{v['id']}",
-                    "violationId": v["id"],
-                    "targetLegId": target_id,
-                    "proposedSupplierId": "SUP_SAMBURU_ELEPHANT",
-                    "proposedTitle": "Elephant Bedroom Camp (5 Doubles Open)",
-                    "proposedStartIso": target_leg["startIso"],
-                    "proposedEndIso": target_leg["endIso"],
-                    "costDeltaUsd": -200,
-                    "rationale": "Elephant Bedroom Camp has 5 double tents open and accepts the existing $1,200 (25%) deposit without requiring extra funds.",
-                    "status": "PENDING_OPERATOR",
-                })
-            elif v["ruleCode"] in ("DOUBLE_BOOKED_SUPPLIER", "ROOM_CAPACITY_EXCEEDED", "DATE_OVERLAP"):
-                proposals.append({
-                    "id": f"PROP-{v['id']}",
-                    "violationId": v["id"],
-                    "targetLegId": target_id,
-                    "proposedSupplierId": "SUP_MARA_GOVERNORS",
-                    "proposedTitle": "Governors' Main Camp (5 Tents Confirmed)",
-                    "proposedStartIso": target_leg["startIso"],
-                    "proposedEndIso": "2026-08-12T05:00:00Z",
-                    "costDeltaUsd": 150,
-                    "rationale": "Re-routes to Governors' Main Camp with 5 open tents and aligns check-out before the Mara North check-in window.",
-                    "status": "PENDING_OPERATOR",
-                })
-            elif v["ruleCode"] in ("PARK_GATE_CURFEW", "TRANSFER_BUFFER_BREACH"):
-                flight_leg = next((l for l in sorted_legs if l["type"] == "FLIGHT"), target_leg)
-                proposals.append({
-                    "id": f"PROP-{v['id']}",
-                    "violationId": v["id"],
-                    "targetLegId": flight_leg["id"],
-                    "proposedSupplierId": "AIR_AMBO_MIDDAY",
-                    "proposedTitle": "AirKenya Wilson -> Amboseli Midday (13:00-13:45 EAT)",
-                    "proposedStartIso": "2026-08-14T10:00:00Z",
-                    "proposedEndIso": "2026-08-14T10:45:00Z",
-                    "costDeltaUsd": 180,
-                    "rationale": "Moves charter to the 13:00 EAT midday departure so the downstream transfer clears Kimana Gate around 15:30 EAT, 2.5 hours before curfew.",
-                    "status": "PENDING_OPERATOR",
-                })
-            elif v["ruleCode"] == "RATE_CUTOFF_DRIFT":
-                proposals.append({
-                    "id": f"PROP-{v['id']}",
-                    "violationId": v["id"],
-                    "targetLegId": target_id,
-                    "proposedSupplierId": "SUP_OLPEJETA_KICHWA",
-                    "proposedTitle": "Ol Pejeta Bush Camp (Fixed Contract Rate)",
-                    "proposedStartIso": "2026-08-18T13:30:00Z",
-                    "proposedEndIso": target_leg["endIso"],
-                    "costDeltaUsd": 150,
-                    "rationale": "Switches to contracted fixed-tariff partner Ol Pejeta Bush Camp ($3,100) with 18:00 EAT escort access, avoiding the $3,650 peak rate hike.",
-                    "status": "PENDING_OPERATOR",
-                })
-            elif v["ruleCode"] == "DEPOSIT_SHORTFALL":
-                proposals.append({
-                    "id": f"PROP-{v['id']}",
-                    "violationId": v["id"],
-                    "targetLegId": target_id,
-                    "proposedSupplierId": "SUP_SAMBURU_ELEPHANT",
-                    "proposedTitle": "Elephant Bedroom Camp (25% Corporate Lock)",
-                    "proposedStartIso": target_leg["startIso"],
-                    "proposedEndIso": target_leg["endIso"],
-                    "costDeltaUsd": -200,
-                    "rationale": "Satisfies deposit lock immediately with the $1,200 already paid and clears the room shortage.",
-                    "status": "PENDING_OPERATOR",
-                })
-
-    model_ranking = (
-        rank_proposals_with_gemini(run_id, proposals, violations)
-        if verification_mode == "model_assisted"
-        else {
-            "recommendedProposalId": proposals[0]["id"] if proposals else None,
-            "rankedOptionIds": [p["id"] for p in proposals],
-            "tradeoffRationale": "Rule-only deterministic ranking.",
-            "confidenceScore": 100 if not proposals else 0,
-            "modelRankingStatus": "NOT_REQUESTED",
-        }
-    )
-
-    status: str = "AWAITING_HITL" if violations else "VERIFIED"
-    step_logs.append({
-        "stepIndex": 4,
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    logs = list(state.get("step_logs") or [])
+    path = [*(state.get("graph_path") or []), "confirm_clean"]
+    logs.append({
+        "stepIndex": len(logs) + 1,
         "agentName": "Resolution & HITL Router",
-        "action": (
-            f"Prepared {len(proposals)} recovery proposal(s) and paused impacted downstream legs for operator sign-off."
-            if violations
-            else "Zero violations detected; confirmed all supplier holds automatically."
-        ),
-        "toolCalled": "route_to_hitl_queue" if violations else "lock_confirmed_holds",
-        "stateTransition": f"{'AWAITING_HITL' if violations else 'VERIFIED'}",
+        "action": "Zero violations detected; LangGraph clean branch confirmed all supplier holds automatically.",
+        "toolCalled": "langgraph.edge:confirm_clean",
+        "stateTransition": "VERIFIED",
+        "timestampIso": now_iso,
+        "durationMs": max(1, round((time.perf_counter() - t3) * 1000)),
+        "inputPayload": {"proposalCount": 0, "verificationMode": state.get("verification_mode", "rule_only")},
+        "outputPayload": {"status": "VERIFIED", "graphPath": path, "modelRankingStatus": "NO_PROPOSALS"},
+    })
+    return {
+        "status": "VERIFIED",
+        "proposals": [],
+        "model_ranking": {
+            "recommendedProposalId": None,
+            "rankedOptionIds": [],
+            "tradeoffRationale": "Zero proposals require ranking.",
+            "confidenceScore": 100,
+            "modelRankingStatus": "NO_PROPOSALS",
+        },
+        "step_logs": logs,
+        "graph_path": path,
+    }
+
+
+def node_conflict_exit(state: SafariDeskGraphState) -> Dict[str, Any]:
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    logs = list(state.get("step_logs") or [])
+    path = [*(state.get("graph_path") or []), "conflict_exit"]
+    violations = state.get("violations") or []
+    logs.append({
+        "stepIndex": len(logs) + 1,
+        "agentName": "Operator Sign-Off",
+        "action": f"Post-HITL LangGraph cyclical re-check detected {len(violations)} remaining violation(s).",
+        "toolCalled": "langgraph.edge:conflict_exit",
+        "stateTransition": "AWAITING_HITL -> CONFLICT_DETECTED",
+        "timestampIso": now_iso,
+        "durationMs": 1,
+        "inputPayload": {"recheck": True},
+        "outputPayload": {"status": "CONFLICT_DETECTED", "remainingViolations": len(violations), "graphPath": path},
+    })
+    return {"status": "CONFLICT_DETECTED", "step_logs": logs, "graph_path": path}
+
+
+def node_propose_resolutions(state: SafariDeskGraphState) -> Dict[str, Any]:
+    sorted_legs = list(state.get("sorted_legs") or [])
+    violations = list(state.get("violations") or [])
+    proposals: List[Dict[str, Any]] = []
+    seen_targets = set()
+    for v in violations:
+        target_id = v["legIds"][0]
+        if target_id in seen_targets:
+            continue
+        seen_targets.add(target_id)
+        target_leg = next((l for l in sorted_legs if l["id"] == target_id), sorted_legs[0])
+
+        if v["ruleCode"] in ("DOUBLE_BOOKED_SUPPLIER", "ROOM_CAPACITY_EXCEEDED") and "SAMBURU" in target_leg["supplierId"]:
+            proposals.append({
+                "id": f"PROP-{v['id']}",
+                "violationId": v["id"],
+                "targetLegId": target_id,
+                "proposedSupplierId": "SUP_SAMBURU_ELEPHANT",
+                "proposedTitle": "Elephant Bedroom Camp (5 Doubles Open)",
+                "proposedStartIso": target_leg["startIso"],
+                "proposedEndIso": target_leg["endIso"],
+                "costDeltaUsd": -200,
+                "rationale": "Elephant Bedroom Camp has 5 double tents open and accepts the existing $1,200 (25%) deposit without requiring extra funds.",
+                "status": "PENDING_OPERATOR",
+            })
+        elif v["ruleCode"] in ("DOUBLE_BOOKED_SUPPLIER", "ROOM_CAPACITY_EXCEEDED", "DATE_OVERLAP"):
+            proposals.append({
+                "id": f"PROP-{v['id']}",
+                "violationId": v["id"],
+                "targetLegId": target_id,
+                "proposedSupplierId": "SUP_MARA_GOVERNORS",
+                "proposedTitle": "Governors' Main Camp (5 Tents Confirmed)",
+                "proposedStartIso": target_leg["startIso"],
+                "proposedEndIso": "2026-08-12T05:00:00Z",
+                "costDeltaUsd": 150,
+                "rationale": "Re-routes to Governors' Main Camp with 5 open tents and aligns check-out before the Mara North check-in window.",
+                "status": "PENDING_OPERATOR",
+            })
+        elif v["ruleCode"] in ("PARK_GATE_CURFEW", "TRANSFER_BUFFER_BREACH"):
+            flight_leg = next((l for l in sorted_legs if l["type"] == "FLIGHT"), target_leg)
+            proposals.append({
+                "id": f"PROP-{v['id']}",
+                "violationId": v["id"],
+                "targetLegId": flight_leg["id"],
+                "proposedSupplierId": "AIR_AMBO_MIDDAY",
+                "proposedTitle": "AirKenya Wilson -> Amboseli Midday (13:00-13:45 EAT)",
+                "proposedStartIso": "2026-08-14T10:00:00Z",
+                "proposedEndIso": "2026-08-14T10:45:00Z",
+                "costDeltaUsd": 180,
+                "rationale": "Moves charter to the 13:00 EAT midday departure so the downstream transfer clears Kimana Gate around 15:30 EAT, 2.5 hours before curfew.",
+                "status": "PENDING_OPERATOR",
+            })
+        elif v["ruleCode"] == "RATE_CUTOFF_DRIFT":
+            proposals.append({
+                "id": f"PROP-{v['id']}",
+                "violationId": v["id"],
+                "targetLegId": target_id,
+                "proposedSupplierId": "SUP_OLPEJETA_KICHWA",
+                "proposedTitle": "Ol Pejeta Bush Camp (Fixed Contract Rate)",
+                "proposedStartIso": "2026-08-18T13:30:00Z",
+                "proposedEndIso": target_leg["endIso"],
+                "costDeltaUsd": 150,
+                "rationale": "Switches to contracted fixed-tariff partner Ol Pejeta Bush Camp ($3,100) with 18:00 EAT escort access, avoiding the $3,650 peak rate hike.",
+                "status": "PENDING_OPERATOR",
+            })
+        elif v["ruleCode"] == "DEPOSIT_SHORTFALL":
+            proposals.append({
+                "id": f"PROP-{v['id']}",
+                "violationId": v["id"],
+                "targetLegId": target_id,
+                "proposedSupplierId": "SUP_SAMBURU_ELEPHANT",
+                "proposedTitle": "Elephant Bedroom Camp (25% Corporate Lock)",
+                "proposedStartIso": target_leg["startIso"],
+                "proposedEndIso": target_leg["endIso"],
+                "costDeltaUsd": -200,
+                "rationale": "Satisfies deposit lock immediately with the $1,200 already paid and clears the room shortage.",
+                "status": "PENDING_OPERATOR",
+            })
+
+    return {
+        "proposals": proposals,
+        "graph_path": [*(state.get("graph_path") or []), "propose_resolutions"],
+    }
+
+
+def route_ranking_mode(state: SafariDeskGraphState) -> str:
+    if state.get("verification_mode") == "model_assisted":
+        return "rank_with_gemini"
+    return "route_hitl"
+
+
+def node_rank_with_gemini(state: SafariDeskGraphState) -> Dict[str, Any]:
+    ranking = rank_proposals_with_gemini(
+        state["run_id"],
+        list(state.get("proposals") or []),
+        list(state.get("violations") or []),
+    )
+    return {
+        "model_ranking": ranking,
+        "graph_path": [*(state.get("graph_path") or []), "rank_with_gemini"],
+    }
+
+
+def node_route_hitl(state: SafariDeskGraphState) -> Dict[str, Any]:
+    t3 = time.perf_counter()
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    proposals = list(state.get("proposals") or [])
+    model_ranking = state.get("model_ranking") or {
+        "recommendedProposalId": proposals[0]["id"] if proposals else None,
+        "rankedOptionIds": [p["id"] for p in proposals],
+        "tradeoffRationale": "Rule-only deterministic ranking.",
+        "confidenceScore": 100 if not proposals else 0,
+        "modelRankingStatus": "NOT_REQUESTED",
+    }
+    path = [*(state.get("graph_path") or []), "route_hitl"]
+    logs = list(state.get("step_logs") or [])
+    logs.append({
+        "stepIndex": len(logs) + 1,
+        "agentName": "Resolution & HITL Router",
+        "action": f"Prepared {len(proposals)} recovery proposal(s) and paused LangGraph thread {state.get('thread_id')} at hitl_gate interrupt().",
+        "toolCalled": "langgraph.interrupt:hitl_gate",
+        "stateTransition": "AWAITING_HITL",
         "timestampIso": now_iso,
         "durationMs": max(1, round((time.perf_counter() - t3) * 1000)),
         "inputPayload": {
             "proposalCount": len(proposals),
-            "verificationMode": verification_mode,
+            "verificationMode": state.get("verification_mode", "rule_only"),
+            "threadId": state.get("thread_id"),
         },
         "outputPayload": {
-            "status": status,
+            "status": "AWAITING_HITL",
             "proposals": [{"id": p["id"], "costDeltaUsd": p["costDeltaUsd"]} for p in proposals],
             "modelRankingStatus": model_ranking.get("modelRankingStatus"),
+            "graphPath": path,
         },
     })
+    return {
+        "status": "AWAITING_HITL",
+        "model_ranking": model_ranking,
+        "step_logs": logs,
+        "graph_path": path,
+    }
 
+
+def node_hitl_gate(state: SafariDeskGraphState) -> Dict[str, Any]:
+    if state.get("hitl_decision"):
+        return {"graph_path": [*(state.get("graph_path") or []), "hitl_gate"]}
+    decision_payload = interrupt({
+        "runId": state.get("run_id"),
+        "threadId": state.get("thread_id"),
+        "proposals": state.get("proposals") or [],
+        "violations": state.get("violations") or [],
+    })
+    return {
+        "hitl_decision": str(decision_payload.get("decision", "REJECTED")),
+        "hitl_proposal_id": decision_payload.get("proposalId"),
+        "hitl_operator_note": decision_payload.get("operatorNote", ""),
+        "graph_path": [*(state.get("graph_path") or []), "hitl_gate"],
+    }
+
+
+def route_after_hitl(state: SafariDeskGraphState) -> str:
+    if state.get("hitl_decision") == "REJECTED":
+        return "rollback_holds"
+    return "apply_proposal"
+
+
+def node_rollback_holds(state: SafariDeskGraphState) -> Dict[str, Any]:
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    registry = state.get("registry") or {}
+    adapter = RegistrySupplierAdapter(registry)
+    legs = [dict(l) for l in (state.get("sorted_legs") or [])]
+    for leg in legs:
+        leg["holdStatus"] = "ROLLED_BACK"
+        adapter.releaseHold(f"HLD-{leg['id']}", leg["supplierId"], "operator_rejected")
+    path = [*(state.get("graph_path") or []), "rollback_holds"]
+    logs = list(state.get("step_logs") or [])
+    note_text = str(state.get("hitl_operator_note", ""))
+    logs.append({
+        "stepIndex": len(logs) + 1,
+        "agentName": "Operator Sign-Off",
+        "action": f"Operator REJECTED proposal {state.get('hitl_proposal_id')}. Note: {note_text}. LangGraph rollback_holds released all legs.",
+        "toolCalled": "langgraph.node:rollback_holds",
+        "stateTransition": "AWAITING_HITL -> ROLLED_BACK",
+        "timestampIso": now_iso,
+        "durationMs": 1,
+        "inputPayload": {"proposalId": state.get("hitl_proposal_id"), "decision": "REJECTED"},
+        "outputPayload": {"status": "ROLLED_BACK", "graphPath": path},
+    })
+    return {
+        "status": "ROLLED_BACK",
+        "risk_score": 100,
+        "sorted_legs": legs,
+        "step_logs": logs,
+        "graph_path": path,
+    }
+
+
+def node_apply_proposal(state: SafariDeskGraphState) -> Dict[str, Any]:
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    proposals = [dict(p) for p in (state.get("proposals") or [])]
+    target_id = state.get("hitl_proposal_id")
+    decision = state.get("hitl_decision") or "APPROVED"
+    note = state.get("hitl_operator_note") or ""
+    target_prop = next((p for p in proposals if p.get("id") == target_id), None)
+    legs = [dict(l) for l in (state.get("sorted_legs") or [])]
+    registry = state.get("registry") or {}
+
+    if target_prop:
+        for p in proposals:
+            if p.get("id") == target_id:
+                p["status"] = decision
+                p["operatorNote"] = note
+        orig_leg = next((l for l in legs if l["id"] == target_prop.get("targetLegId")), None)
+        orig_end = orig_leg["endIso"] if orig_leg else None
+        sup_match = registry.get(target_prop.get("proposedSupplierId", ""), {})
+        patched: List[Dict[str, Any]] = []
+        for l in legs:
+            if l["id"] == target_prop.get("targetLegId"):
+                next_total = max(0.0, float(l.get("totalRateUsd", 0)) + float(target_prop.get("costDeltaUsd", 0)))
+                next_pct = float(sup_match.get("requiredDepositPct", l.get("requiredDepositPct", 0.5)))
+                next_dep = max(float(l.get("depositPaidUsd", 0)), round(next_total * next_pct, 2))
+                l = {
+                    **l,
+                    "supplierId": target_prop["proposedSupplierId"],
+                    "title": target_prop["proposedTitle"],
+                    "startIso": target_prop.get("proposedStartIso") or l["startIso"],
+                    "endIso": target_prop.get("proposedEndIso") or l["endIso"],
+                    "gateCloseTimeEat": sup_match.get("gateCloseTimeEat") or l.get("gateCloseTimeEat"),
+                    "totalRateUsd": next_total,
+                    "requiredDepositPct": next_pct,
+                    "depositPaidUsd": next_dep,
+                    "holdStatus": "HELD",
+                }
+            patched.append(l)
+        if orig_leg and orig_leg.get("type") == "FLIGHT" and orig_end:
+            new_flight = next((l for l in patched if l["id"] == orig_leg["id"]), None)
+            if new_flight:
+                delta = parse_iso(new_flight["endIso"]) - parse_iso(orig_end)
+                if delta.total_seconds() != 0:
+                    f_idx = next((idx for idx, l in enumerate(patched) if l["id"] == orig_leg["id"]), len(patched))
+                    for idx in range(f_idx + 1, len(patched)):
+                        if patched[idx]["type"] in ("TRANSFER", "PARK_ENTRY"):
+                            patched[idx] = {
+                                **patched[idx],
+                                "startIso": (parse_iso(patched[idx]["startIso"]) + delta).isoformat().replace("+00:00", "Z"),
+                                "endIso": (parse_iso(patched[idx]["endIso"]) + delta).isoformat().replace("+00:00", "Z"),
+                            }
+        legs = patched
+
+    path = [*(state.get("graph_path") or []), "apply_proposal"]
+    logs = list(state.get("step_logs") or [])
+    logs.append({
+        "stepIndex": len(logs) + 1,
+        "agentName": "Operator Sign-Off",
+        "action": f"Applied {decision} for {target_id}; LangGraph cyclical edge looping back to verify_suppliers.",
+        "toolCalled": "langgraph.edge:apply_proposal->verify_suppliers",
+        "stateTransition": "AWAITING_HITL -> VERIFYING_INVENTORY",
+        "timestampIso": now_iso,
+        "durationMs": 1,
+        "inputPayload": {"proposalId": target_id, "decision": decision},
+        "outputPayload": {"loopBackTo": "verify_suppliers", "graphPath": path},
+    })
+    return {
+        "sorted_legs": legs,
+        "proposals": proposals,
+        "recheck_after_hitl": True,
+        "step_logs": logs,
+        "graph_path": path,
+    }
+
+
+def build_verifier_graph() -> Any:
+    builder = StateGraph(SafariDeskGraphState)
+    builder.add_node("entry_router", node_entry_router)
+    builder.add_node("parse_legs", node_parse_legs)
+    builder.add_node("verify_suppliers", node_verify_suppliers)
+    builder.add_node("adjudicate_risk", node_adjudicate_risk)
+    builder.add_node("confirm_clean", node_confirm_clean)
+    builder.add_node("conflict_exit", node_conflict_exit)
+    builder.add_node("propose_resolutions", node_propose_resolutions)
+    builder.add_node("rank_with_gemini", node_rank_with_gemini)
+    builder.add_node("route_hitl", node_route_hitl)
+    builder.add_node("hitl_gate", node_hitl_gate)
+    builder.add_node("rollback_holds", node_rollback_holds)
+    builder.add_node("apply_proposal", node_apply_proposal)
+
+    builder.add_edge(START, "entry_router")
+    builder.add_conditional_edges(
+        "entry_router",
+        route_entry,
+        {"hitl_gate": "hitl_gate", "parse_legs": "parse_legs"},
+    )
+    builder.add_edge("parse_legs", "verify_suppliers")
+    builder.add_edge("verify_suppliers", "adjudicate_risk")
+    builder.add_conditional_edges(
+        "adjudicate_risk",
+        route_after_adjudication,
+        {
+            "confirm_clean": "confirm_clean",
+            "conflict_exit": "conflict_exit",
+            "propose_resolutions": "propose_resolutions",
+        },
+    )
+    builder.add_edge("confirm_clean", END)
+    builder.add_edge("conflict_exit", END)
+    builder.add_conditional_edges(
+        "propose_resolutions",
+        route_ranking_mode,
+        {"rank_with_gemini": "rank_with_gemini", "route_hitl": "route_hitl"},
+    )
+    builder.add_edge("rank_with_gemini", "route_hitl")
+    builder.add_edge("route_hitl", "hitl_gate")
+    builder.add_conditional_edges(
+        "hitl_gate",
+        route_after_hitl,
+        {"rollback_holds": "rollback_holds", "apply_proposal": "apply_proposal"},
+    )
+    builder.add_edge("rollback_holds", END)
+    builder.add_edge("apply_proposal", "verify_suppliers")
+    return builder.compile(checkpointer=MemorySaver())
+
+
+VERIFIER_GRAPH = build_verifier_graph()
+
+
+def format_graph_output(state: Dict[str, Any], run_id: str, thread_id: str) -> Dict[str, Any]:
     return {
         "runId": run_id,
-        "status": status,
-        "riskScore": risk_score,
-        "legs": sorted_legs,
-        "violations": violations,
-        "proposals": proposals,
-        "stepLogs": step_logs,
-        "verificationMode": verification_mode,
-        "modelRanking": model_ranking,
+        "threadId": thread_id,
+        "orchestratorEngine": "langgraph-stategraph",
+        "checkpointPaused": bool(state.get("__interrupt__")),
+        "graphPath": state.get("graph_path") or [],
+        "status": state.get("status", "VERIFIED"),
+        "riskScore": state.get("risk_score", 0),
+        "legs": state.get("sorted_legs") or [],
+        "violations": state.get("violations") or [],
+        "proposals": state.get("proposals") or [],
+        "stepLogs": state.get("step_logs") or [],
+        "verificationMode": state.get("verification_mode", "rule_only"),
+        "modelRanking": state.get("model_ranking"),
     }
+
+
+def verify_legs_pipeline(
+    run_id: str,
+    raw_legs: List[ItineraryLegModel],
+    rule_config: Optional[RuleConfigModel] = None,
+    supplier_overrides: Optional[List[SupplierOverrideModel]] = None,
+    verification_mode: str = "rule_only",
+    thread_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    cfg = rule_config or RuleConfigModel()
+    registry = build_effective_registry(supplier_overrides)
+    eff_thread = thread_id or f"thr-{run_id}-{int(time.time() * 1000)}"
+    initial_state: SafariDeskGraphState = {
+        "run_id": run_id,
+        "thread_id": eff_thread,
+        "entry_mode": "verify",
+        "recheck_after_hitl": False,
+        "raw_legs": [l.model_dump() for l in raw_legs],
+        "rule_config": cfg.model_dump(),
+        "supplier_overrides": [o.model_dump() for o in (supplier_overrides or [])],
+        "registry": registry,
+        "verification_mode": verification_mode,
+        "step_logs": [],
+        "graph_path": [],
+    }
+    result = VERIFIER_GRAPH.invoke(
+        initial_state,
+        config={"configurable": {"thread_id": eff_thread}},
+    )
+    return format_graph_output(result, run_id, eff_thread)
 
 
 @app.get("/health")
 def health() -> Dict[str, Any]:
     return {
         "status": "ok",
-        "service": "routeguard-ops-fastapi",
-        "version": "1.2.0",
+        "service": "safari-desk-langgraph-fastapi",
+        "engine": "langgraph-stategraph",
+        "version": "2.0.0",
+        "graphNodes": [
+            "parse_legs",
+            "verify_suppliers",
+            "adjudicate_risk",
+            "confirm_clean",
+            "propose_resolutions",
+            "rank_with_gemini",
+            "route_hitl",
+            "hitl_gate",
+            "apply_proposal",
+            "rollback_holds",
+        ],
         "timestampIso": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
 
@@ -587,6 +1128,79 @@ def verify(req: VerifyRequest) -> Dict[str, Any]:
         req.ruleConfig,
         req.supplierOverrides,
         req.verificationMode,
+        req.threadId,
+    )
+
+
+@app.post("/hitl/resume")
+def hitl_resume(req: HitlResumeRequest) -> Dict[str, Any]:
+    rid = req.runId or f"RG-{int(time.time())}"
+    eff_thread = req.threadId or f"thr-{rid}-{int(time.time() * 1000)}"
+    config = {"configurable": {"thread_id": eff_thread}}
+    snapshot = VERIFIER_GRAPH.get_state(config)
+    if snapshot and snapshot.next:
+        result = VERIFIER_GRAPH.invoke(
+            Command(
+                resume={
+                    "decision": req.decision,
+                    "proposalId": req.proposalId,
+                    "operatorNote": req.operatorNote,
+                }
+            ),
+            config=config,
+        )
+        return format_graph_output(result, rid, eff_thread)
+
+    cfg = req.ruleConfig or RuleConfigModel()
+    registry = build_effective_registry(req.supplierOverrides)
+    stateless_state: SafariDeskGraphState = {
+        "run_id": rid,
+        "thread_id": eff_thread,
+        "entry_mode": "resume_stateless",
+        "recheck_after_hitl": False,
+        "sorted_legs": [l.model_dump() for l in req.legs],
+        "proposals": req.proposals,
+        "rule_config": cfg.model_dump(),
+        "supplier_overrides": [o.model_dump() for o in (req.supplierOverrides or [])],
+        "registry": registry,
+        "verification_mode": req.verificationMode,
+        "hitl_decision": req.decision,
+        "hitl_proposal_id": req.proposalId,
+        "hitl_operator_note": req.operatorNote,
+        "step_logs": [],
+        "graph_path": [],
+    }
+    result = VERIFIER_GRAPH.invoke(stateless_state, config=config)
+    return format_graph_output(result, rid, eff_thread)
+
+
+@app.post("/adapter/{action}")
+def supplier_adapter_action(
+    action: Literal["checkAvailability", "placeHold", "confirmHold", "releaseHold"],
+    req: AdapterActionRequest,
+) -> Dict[str, Any]:
+    registry = build_effective_registry(req.supplierOverrides)
+    adapter = RegistrySupplierAdapter(registry)
+    if action == "checkAvailability":
+        return adapter.checkAvailability(
+            req.supplierId,
+            req.startIso or "2026-08-10T10:00:00Z",
+            req.endIso or "2026-08-12T07:00:00Z",
+            req.roomsRequested,
+            req.legTotalUsd,
+        )
+    if action == "placeHold":
+        return adapter.placeHold(
+            req.legId or "LEG-ADHOC",
+            req.supplierId,
+            req.startIso or "2026-08-10T10:00:00Z",
+            req.endIso or "2026-08-12T07:00:00Z",
+            req.roomsRequested,
+        )
+    if action == "confirmHold":
+        return adapter.confirmHold(req.holdId or "HLD-ADHOC", req.supplierId)
+    return adapter.releaseHold(
+        req.holdId or "HLD-ADHOC", req.supplierId, req.reason or "operator_release"
     )
 
 
